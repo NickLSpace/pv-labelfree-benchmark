@@ -1,52 +1,332 @@
-[README (GitHub, ss-pi-stgnn-pv).md](https://github.com/user-attachments/files/34557458/README.GitHub.ss-pi-stgnn-pv.md)[Uplo# SS-PI-STGNN: label-free fault detection, degradation tracking and RUL for rooftop PV fleets
 
-Code for the paper **"Unsupervised physics-informed GNN with fuzzy anomaly interpretation for PV fleet
-degradation monitoring"** (N. Litvinov, I. Bizyarkin, V. Korkhov; submitted to *IEEE Access*).
+# SS-PI-STGNN: label-free fault detection, degradation assessment and RUL for rooftop PV fleets
+
+Code for the paper **"Physics-Informed Spatio-Temporal Graph Neural Network for Unsupervised Fault
+Detection and Degradation Assessment in Rooftop Photovoltaic Fleets"** (N. Litvinov, I. Bizyarkin,
+V. Korkhov; *IEEE Access*, under revision).
 
 SS-PI-STGNN is a modular, label-free framework for monitoring rooftop photovoltaic (PV) fleets. It
 combines
 
-- a **physics prior** of the expected power (irradiance, cell temperature, plant metadata);
+- a **physics prior** of the expected power (irradiance, Faiman module temperature, plant metadata);
 - a **self-supervised spatio-temporal graph neural network** (SS-PI-STGNN) over a technically
   clustered station graph, trained without fault labels;
 - interchangeable **degradation estimators** of the efficiency coefficient β1: batch
   **sign-perturbed sums (SPS)** or a recursive **Kalman filter** with the same interface;
-- a **Mamdani fuzzy layer** that assigns physically meaningful fault types to detected events;
-- **censoring-aware remaining useful life (RUL)** with explicit statuses (estimated, upper bound,
-  censored, below threshold);
+- a **Mamdani fuzzy layer** that assigns physically meaningful fault types to detected events,
+  evaluated with the **Brier score** and its Murphy decomposition;
+- **censoring-aware remaining useful life (RUL)** with explicit statuses;
 - two physics-based **baselines**: the performance-ratio rule (**PR**) and its fleet-referenced
-  hourly extension (**PR+**, hour-of-day × month reference and technical peers).
+  hourly extension (**PR+**).
 
 All methods are compared on a **reproducible semi-synthetic benchmark**: faults, degradation and
 configuration changes are injected into real data, network weights are **frozen** (SHA-256 checked
 before and after every protocol), and detectors are compared **at an equal false-alarm budget**
 with event-level cluster-bootstrap intervals and Holm-corrected paired permutation tests.
 
+Results of the reported run (server version, hidden size 64, five seeds) are given in the paper and
+its Supplementary Materials; they are not repeated here.
+
 ---
 
-## Main findings (HKUST fleet, test year 2023)
+## What is new in this version (revision)
 
-- At the reference budget (1.19 alarm events per 1000 h), the network does **not** outperform the
-  ratio baselines: overall event recall 0.083 against 0.120 (PR) and 0.139 (PR+), not
-  significant. None of the seven pre-registered conditions for a gain of the network is met.
-- The network is the best detector of **full-day outages** and detects faults on **newly
-  commissioned plants** (recall 0.12 against 0 for PR and PR+). The fusion
-  **PR+ OR STGNN-day** gives the highest recall (0.157) and F1 (0.266), so the network
-  **complements** rather than replaces physics-based monitoring.
-- The **Kalman filter** reduces the β1 error under linear degradation from 8.36 to 3.36 p.p. and
-  the false degradation evidence from 0.333 to 0.111, but adapts to a permanent step only after
-  about 232 days. **SPS** gives the most accurate plant-specific degradation rates. Both are biased
-  by fleet-wide sensor steps.
-- The **Mamdani layer** types outages reliably but confuses overgeneration with weather-driven
-  deviations. The crisp version of the same rules types more detected events correctly.
-- On the real fleet most stations are **censored** for RUL, and the sources rarely agree on which
-  stations have a finite RUL (Cohen's κ ≤ 0.32).
+Four analyses were added as **separate modules**; the existing modules and the frozen detection model
+are not modified (see [CHANGELOG.md](CHANGELOG.md)):
 
-See the paper for the full results, confidence intervals and limitations.
+| Notebook section | Module | Analysis |
+|---|---|---|
+| 22 | `pv_fuzzy_brier.py` | Brier score, reliability diagrams and Murphy decomposition of the fuzzy layer |
+| 23 | `pv_absorption_fix.py` | Residual absorption (P21): neighbour ratio, weather-regime normalisation, masked self-supervision |
+| 24 | `pv_eta_slowfast.py` | Retrained unbounded slow–fast efficiency head (P20) |
+| 25 | `pv_ablation_components.py` | Component ablation (P22): graph × physics, no physical prior, shuffled graph, α_ph |
+
+In addition, the **server version** (`server/`) runs the full notebook on several GPUs with
+hidden size 64 for all networks; this is the configuration of the results in the paper.
 
 ---
 
 ## Repository structure
+
+```
+.
+├── pv-stgnn-fuzzy-multi-full.ipynb          # base notebook (outputs cleared), sections 1–21
+├── pv-stgnn-fuzzy-multi-full_local.ipynb    # full notebook, sections 1–25, local computer
+├── pv-stgnn-fuzzy-multi-full_kaggle.ipynb   # full notebook, sections 1–25, Kaggle
+├── run_pipeline.py                          # CLI: preprocessing → STGNN → SPS/Kalman → report
+├── run_fuzzy_comparison.py                  # fuzzy-layer comparison on real data
+├── pv_*.py                                  # library modules (tables below)
+├── server/                                  # multi-GPU server run (hidden = 64), see server/README_server.md
+│   ├── pv_server.py                         # jobs: trainings, parts of sections 10/25, cache warm-up, merging
+│   ├── pv_server_run.py                     # orchestrator: dependency graph, GPU slots, resume, status
+│   ├── notebooks/                           # 17 split notebooks (generated by tools/build_server_notebooks.py)
+│   ├── setup_server.sh                      # environment setup
+│   └── run_all.sh                           # start of the full run
+├── tools/
+│   ├── build_notebooks.py                   # builds the _local / _kaggle notebooks from the base notebook
+│   ├── build_server_notebooks.py            # builds server/notebooks from the _local notebook
+│   └── bench_runtime.py                     # runtime benchmark used for server planning
+├── tests/                                   # synthetic fixtures and tests (no HKUST data needed)
+├── requirements.txt
+├── CHANGELOG.md
+└── results/                                 # created at run time (not tracked)
+```
+
+The `pv_*.py` modules are kept flat in the repository root because all notebooks import them from
+`PV_CODE_ROOT`.
+
+### Core pipeline
+
+| Module | Purpose |
+|---|---|
+| `pv_physics_graph.py` | Physics model of expected power, availability masks, station graph, data signature |
+| `pv_preprocess.py` | NaN-preserving hourly aggregation (`min_count`), comparison with zero filling |
+| `pv_cohorts.py` | Coverage, commissioning cohorts, cold-start handling |
+| `pv_clustering.py` | Multi-view technical clustering, weather regimes, anomaly-event features and classes |
+| `pv_stgnn_unsupervised.py` | SS-PI-STGNN (baseline and multi-view), threshold calibration, event extraction |
+| `pv_sps.py` | Sign-perturbed sums: quarterly β1 with exact confidence regions |
+| `pv_kalman.py` | Kalman filter / RTS smoother for β0…β3 with the same API as `pv_sps.py` |
+| `pv_estimator_comparison.py` | SPS vs Kalman on the final output: Silhouette, Davies–Bouldin, Calinski–Harabasz, ARI |
+| `pv_fuzzy.py`, `pv_fuzzy_calibration.py` | Mamdani fuzzy layer (original and calibrated rule sets) |
+| `pv_prplus.py` | PR+ baseline (hour × month reference, technical peers, causal rolling median) |
+| `pv_rul.py` | RUL of the real fleet with censoring |
+| `pv_report.py` | Figures and spreadsheets |
+| `pv_png_only.py`, `pv_fig_layout.py` | PNG-only figure output; automatic figure layout (no overlapping labels) |
+
+### Evaluation protocols
+
+Protocol identifiers follow Table "Evaluation protocols" of the paper.
+
+| Protocol | Section | Module(s) | Question |
+|---|---|---|---|
+| P10 | 10 | `pv_semisynth_gen.py`, `pv_semisynth_eval.py` | Detection, fault type and β1 of the base detector on injected faults |
+| P11 | 11 | `pv_semisynth_sensitivity.py` | Sensitivity to the quantile *q*, minimum event length and the source of η̂ |
+| P12 | 12 | `pv_fixes_eval.py` | Detector refinements S0–S4 vs PR, PR+, zero-power rule, Isolation Forest |
+| P13 | 13 | `pv_fcm_ablation.py` | Fuzzy c-means instead of k-means |
+| P14 | 14 | `pv_stgnn_value.py` | SS-PI-STGNN vs PR/PR+ at equal budgets, strata, fusion, cold start |
+| P15, P16 | 15, 16 | `pv_modal_data.py`, `pv_semisynth_modal_gen.py`, `pv_stgnn_multimodal.py`, `pv_modal_eval.py`, `pv_shading.py`, `pv_kalman_uncertainty.py`, `pv_stgnn_factorized.py` | Inverter-level modalities (Supplementary) |
+| — | 17, 21 | `pv_metrics_summary.py`, `pv_metrics_stats.py` | Summary metrics, intervals, paired tests, per-protocol method tables |
+| P18 | 18 | `pv_semisynth_config.py` | Configuration changes: module loss and module addition |
+| P19 | 19 | `pv_rul.py` | RUL of the real fleet |
+| P20 | 20, 24 | `pv_rul_semisynth.py`, `pv_eta_slowfast.py` | Degradation rate and RUL against injected truth; slow–fast head |
+| RQ3 | 22 | `pv_fuzzy_brier.py` | Probabilistic quality of the fuzzy memberships |
+| P21 | 23 | `pv_absorption_fix.py` | Remedies for residual absorption |
+| P22 | 25 | `pv_ablation_components.py` | Component ablation |
+
+Metrics are comparable **only within a protocol**: each protocol has its own events and its own
+false-alarm budget.
+
+---
+
+## Installation
+
+Python ≥ 3.10. A CUDA GPU is recommended for training; all evaluation protocols also run on CPU
+with cached checkpoints.
+
+```bash
+git clone https://github.com/<user>/ss-pi-stgnn-pv.git
+cd ss-pi-stgnn-pv
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Install PyTorch for your CUDA version from <https://pytorch.org> if the default wheel does not fit.
+
+---
+
+## Data
+
+The code uses the open **HKUST rooftop PV dataset**: 60 grid-connected rooftop stations on the
+campus of the Hong Kong University of Science and Technology, 2021–2023, with on-site weather data
+and a Brick metadata model.
+
+- Paper: Z. Lin et al., "A high-resolution three-year dataset supporting rooftop photovoltaics (PV)
+  generation analytics", *Scientific Data* 12, 63 (2025),
+  [doi:10.1038/s41597-025-04397-y](https://doi.org/10.1038/s41597-025-04397-y)
+- Data: Dryad, [doi:10.5061/dryad.m37pvmd99](https://doi.org/10.5061/dryad.m37pvmd99)
+
+The notebooks expect the original folder layout:
+
+```
+Dataset/
+├── Metadata/PV generation system metadata.ttl
+└── Time series dataset/
+    ├── PV generation dataset/
+    │   ├── PV stations without panel level optimizer/Site level dataset/*.csv
+    │   └── PV stations with panel level optimizer/
+    │       ├── Site level dataset/*.csv
+    │       └── Inverter level dataset/*.csv        # only for sections 15–16
+    └── Meteorological dataset/*.csv
+```
+
+Set `PV_DATA_ROOT` to the folder that **contains** `Dataset/`. The data are not redistributed in
+this repository.
+
+---
+
+## Running
+
+### 1. Server, several GPUs (configuration of the paper)
+
+```bash
+bash server/setup_server.sh                    # once: .venv, PyTorch + CUDA, kernel pv64, notebooks
+DATA=~/data/hkust bash server/run_all.sh       # full run in the background, resumable
+python server/pv_server_run.py --root runs/h64 --status
+```
+
+Defaults: hidden size 64, 15 epochs, five training seeds `0,1,42,77,4700`, three placement seeds
+`0,1,2`, SPS and Kalman. The run consists of 17 notebooks and 183 jobs (90 trainings), 200 tasks in
+total, executed on 16 slots (4 GPUs × 4 processes). Results are packed into `runs/h64/results_shared.zip`,
+`results_sps.zip` and `results_kalman.zip`. Details, parameters and failure handling:
+[server/README_server.md](server/README_server.md).
+
+Use a new `--root` folder when the hidden size changes: checkpoint names do not contain the hidden
+size, and a cache from another configuration would be reused.
+
+### 2. Local computer
+
+Open `pv-stgnn-fuzzy-multi-full_local.ipynb`, set `PV_DATA_ROOT` (and optionally `PV_CODE_ROOT`,
+`PV_WORK_ROOT`, `PV_DEVICE`), and run the notebook twice: with `ESTIMATOR = "sps"` and with
+`ESTIMATOR = "kalman"`; the second run reuses the frozen checkpoints of the first one.
+The local and Kaggle notebooks use hidden size 32 by default so that they fit a 6 GB laptop GPU;
+to reproduce the numbers of the paper, use the server run.
+
+### 3. Kaggle
+
+Upload the repository as a Kaggle dataset, attach it together with the HKUST dataset and open
+`pv-stgnn-fuzzy-multi-full_kaggle.ipynb`; the dataset paths under `/kaggle/input` are detected
+automatically. Outputs are written to `/kaggle/working/results`.
+
+### Command line
+
+```bash
+python run_pipeline.py --df_pickled hourly.pkl --ttl "PV generation system metadata.ttl" \
+    --out results --epochs 15 --train_stride 1 --seeds 0 1 42 77 4700 --estimator sps
+```
+
+`hourly.pkl` is the hourly table produced by the preprocessing cells of the notebook.
+
+---
+
+## Training configuration
+
+| Setting | Value |
+|---|---|
+| Encoder | gated causal TCN, 4 layers, kernel 2, dilations 1–8; graph attention with physical prior |
+| Hidden size | 64 (server run, all networks); 32 by default in the local / Kaggle notebooks |
+| Window / horizon | 48 h / 1 h |
+| Optimiser | Adam, lr 1e-3, weight decay 1e-5, gradient clipping 5 |
+| Scheduler | ReduceLROnPlateau, factor 0.5, patience 3 |
+| Training | at most 15 epochs, batch 64, early stopping with patience 3 on 10 % validation data |
+| Training period | 2021–2022, no fault labels |
+| Seeds | training `{0, 1, 42, 77, 4700}`; placements of injected events `{0, 1, 2}` |
+| Fine-tuning | 30 days of 2023 with replay (real-data results only; semi-synthetic protocols use the checkpoint before fine-tuning) |
+
+---
+
+## Reproducibility
+
+- **Frozen weights.** After calibration the weights and thresholds are saved to
+  `results/cache/stgnn_frozen_<variant>_<seed>.pt` before any fine-tuning. All protocols load these
+  checkpoints with `requires_grad=False`; `fit` and `online_fine_tune` are blocked, and the SHA-256
+  of the weights is compared before and after each run. The models added in sections 23–25 have
+  their own frozen checkpoints with the same check.
+- **Data signature.** Checkpoints store the station list and the SHA-256 of the training period; a
+  checkpoint from other data is retrained or rejected with `CheckpointMismatch`.
+- **Seeds.** Five training seeds × three placement seeds. Seeds are not treated as independent
+  observations: all rows of one injected event are resampled together in the bootstrap.
+- **Statistics.** Event-level cluster bootstrap (2000 replicates), paired permutation tests, Holm
+  correction within a protocol; station bootstrap for degradation rates and RUL.
+- **Equal budgets.** Thresholds are set on data without injections; methods are compared at the same
+  false-alarm rate on the clean test data.
+- **Outputs.** Figures are written only as PNG; tables as LaTeX (`booktabs`) and CSV; all text in
+  English.
+
+---
+
+## Outputs
+
+```
+results/
+├── cache/        # frozen checkpoints and intermediate results
+├── figures/      # *.png
+├── semisynth/ sensitivity/ fixes/ fcm/ value/ modal/ fmm/ config/ rul/ rul_semisynth/
+├── brier/ absorption/ eta_sf/ ablation/          # sections 22–25
+└── summary/      # summary metrics, per-protocol method tables, seed check
+```
+
+---
+
+## Tests
+
+All tests run on synthetic fixtures (no HKUST data required), on CPU.
+
+```bash
+python tests/synthetic_test.py              # SPS / Kalman
+python tests/semisynth_test.py              # generation and evaluation with a small STGNN
+python tests/sensitivity_test.py            # P11
+python tests/notebook_section12_13_test.py  # notebook sections 10, 12–14
+python tests/modal_test.py                  # P15
+python tests/fmm_test.py                    # P16
+python tests/config_test.py                 # P18
+python tests/rul_test.py                    # P19
+python tests/rul_semisynth_test.py          # P20
+python tests/summary_test.py                # section 17
+python tests/method_tables_test.py          # section 21
+python tests/brier_test.py                  # section 22
+python tests/absorption_test.py             # section 23
+python tests/eta_slowfast_test.py           # section 24
+python tests/ablation_components_test.py    # section 25
+python tests/seed_audit_test.py             # five seeds in every saved result
+python tests/server_test.py                 # orchestrator, merged parts = sequential run
+python tests/fig_layout_test.py             # figure layout
+python tests/png_only_test.py               # PNG-only output
+```
+
+Test outputs are written to `tests/out*/` and are not tracked.
+
+---
+
+## Citation
+
+```bibtex
+@article{litvinov2026sspistgnn,
+  author  = {Litvinov, Nikolai and Bizyarkin, Iaroslav and Korkhov, Vladimir},
+  title   = {Physics-Informed Spatio-Temporal Graph Neural Network for Unsupervised Fault
+             Detection and Degradation Assessment in Rooftop Photovoltaic Fleets},
+  journal = {IEEE Access},
+  year    = {2026},
+  note    = {Under revision}
+}
+
+@article{lin2025hkust,
+  author  = {Lin, Zinan and Zhou, Qi and Wang, Zhe and Wang, Ce and Bookhart, Davis Boyd and
+             Leung-Shea, Marcus},
+  title   = {A high-resolution three-year dataset supporting rooftop photovoltaics ({PV})
+             generation analytics},
+  journal = {Scientific Data},
+  volume  = {12},
+  pages   = {63},
+  year    = {2025},
+  doi     = {10.1038/s41597-025-04397-y}
+}
+```
+
+---
+
+## Acknowledgements
+
+This work was supported by the Ministry of Economic Development of the Russian Federation
+(Agreement No. 139-15-2025-007, dated April 16, 2025; ID: 000000C313925P3O0002).
+Saint Petersburg University, Saint Petersburg, Russian Federation.
+
+## License
+
+To be added before publication. The HKUST dataset is distributed under its own license on Dryad.
+
+## Contact
+
+Nikolai N. Litvinov — n.n.litvinov@spbu.ru
 
 ```
 .
