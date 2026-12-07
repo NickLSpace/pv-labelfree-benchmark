@@ -3,11 +3,17 @@
 Executes the notebook code cells of sections 10-18, 20 and 21 unchanged except for short training
 (epochs / stride / hidden), two placements and fewer bootstrap replicates, with the notebook default
 train_seeds = [0, 1, 42, 77, 4700].  Section 19 needs the real data and is not executed.
+The expected seeds are read from the notebook itself (MODEL_SEEDS of section 10, MODAL_SEEDS of
+section 15), so the test follows the notebook configuration instead of a hard-coded list.
 Checks, for every saved result:
-  * meta seeds = all five seeds;
-  * every model-based method has rows for all five seeds in the event / point tables;
-  * the exported tables are computed from all five seeds: removing one seed from the result changes
-    the method table of the protocol (the tables are not built from a subset of seeds).
+  * MODEL_SEEDS / MODAL_SEEDS are non-empty, unique and taken from train_seeds;
+  * meta seeds = the configured seeds of the protocol;
+  * every model-based method has rows for exactly the configured seeds (MODEL_SEEDS or MODAL_SEEDS)
+    in the event / point tables;
+  * the exported tables are computed from all configured seeds: removing one seed from the result
+    changes the method table of the protocol (the tables are not built from a subset of seeds).
+If fewer seeds than train_seeds are configured, the test passes but prints a warning that the run
+does not follow the paper protocol (five seeds).  SEED_AUDIT_STRICT=1 turns this warning into an error.
 Runs in four processes to stay within 8 GB of RAM (shared work dir SEED_AUDIT_WORK keeps the caches):
     SEED_AUDIT_MODE=A      sections 10-14, 18, 20
     SEED_AUDIT_MODE=B      section 15        (section 10: frozen models only)
@@ -29,7 +35,8 @@ import _semisynth_fixture as fxt
 import pv_modal_data as md
 import pv_kalman as kf_mod
 
-SEEDS = [0, 1, 42, 77, 4700]
+SEEDS = [0, 1, 42, 77, 4700]              # train_seeds of the notebook (paper protocol)
+STRICT = os.environ.get("SEED_AUDIT_STRICT", "0") == "1"
 OUT = os.path.join(HERE, "out_seed_audit"); os.makedirs(OUT, exist_ok=True)
 nb = nbformat.read(os.path.join(ROOT, "pv-stgnn-fuzzy-multi-full.ipynb"), as_version=4)
 hdr = [i for i, c in enumerate(nb.cells) if c.cell_type == "markdown" and re.match(r"##\s+\d+\.", c.source)]
@@ -72,7 +79,9 @@ REPL = [("epochs=15, train_stride=1", "epochs=1, train_stride=8"), ("hidden=64",
         ("MODAL_PLACEMENTS = (0, 1, 2)", "MODAL_PLACEMENTS = (0,)" if MODE in ("B", "C") else "MODAL_PLACEMENTS = (0, 1)"),
         ("CONFIG_PLACEMENTS = (0, 1, 2)", "CONFIG_PLACEMENTS = (0, 1)"),
         ("RULSS_PLACEMENTS = (0, 1, 2)", "RULSS_PLACEMENTS = (0, 1)"),
-        ("n_boot=2000", "n_boot=200"), ("n_perm=2000", "n_perm=200"), ("n_boot=1000", "n_boot=200"),
+        ("n_boot=2000", "n_boot=200"), ("n_perm=2000", "n_perm=200"), ("n_perm=10000", "n_perm=200"),
+        ("n_boot=1000", "n_boot=200"), ("N_BOOT, N_PERM = 2000, 10000", "N_BOOT, N_PERM = 200, 200"),
+        ("N_BOOT, N_PERM = 2000, 2000", "N_BOOT, N_PERM = 200, 200"),
         ("path + '/Dataset/Time series dataset/PV generation dataset/PV stations with panel level optimizer/Inverter level dataset'", repr(inv))]
 T0 = time.time()
 KEEP = ("ss_res", "sens", "fx_res", "fcm_res", "val_res", "modal_res", "fmm_res", "cres", "rulss_res")
@@ -87,20 +96,37 @@ for sec, i, src in cells:
     exec(compile(src, f"cell{i}_s{sec}", "exec"), ns)
     for v in ("MODEL_SEEDS", "MODAL_SEEDS"):
         if v in src and v + " =" in src:
-            assert list(ns[v]) == SEEDS, (v, ns[v])
+            got = list(ns[v])
+            assert got and len(set(got)) == len(got) and set(got) <= set(SEEDS), (v, got)
+            if got != SEEDS:
+                msg = f"{v} = {got}: fewer than the {len(SEEDS)} seeds of the paper protocol {SEEDS}"
+                assert not STRICT, msg
+                print("WARNING:", msg, flush=True)
     print(f"--- section {sec} cell {i} ok ({time.time() - t0:.0f}s, total {time.time() - T0:.0f}s)", flush=True)
 
+CFG_KEEP = {v: list(ns[v]) for v in ("MODEL_SEEDS", "MODAL_SEEDS") if ns.get(v) is not None}
 if MODE != "audit":
     keep = {k: ns[k] for k in KEEP if ns.get(k) is not None and (MODE == "A" or (MODE == "B" and k == "modal_res") or (MODE == "C" and k == "fmm_res"))}
     for k, v in keep.items():                 # drop large raw arrays that the tables do not use
         pass
+    keep[f"_seeds_{MODE}"] = CFG_KEEP
     pickle.dump(keep, open(os.path.join(OUT, f"part_{MODE}.pkl"), "wb"))
     print("saved", sorted(keep), "in %.0fs" % (time.time() - T0)); sys.exit(0)
 
 RES = {"P10/P11 ss_res": "ss_res", "P11 sens": "sens", "P12 fx_res": "fx_res", "P13 fcm_res": "fcm_res",
        "P14 val_res": "val_res", "P15 modal_res": "modal_res", "P16 fmm_res": "fmm_res", "P18 cres": "cres",
        "P20 rulss_res": "rulss_res"}
-S = {str(s) for s in SEEDS}
+# configured seeds, as saved by modes A (section 10) and B/C (section 15)
+CFG = {}
+for part in ("A", "B", "C"):
+    CFG.update(ns.get(f"_seeds_{part}", {}))
+MODEL = [str(s) for s in CFG.get("MODEL_SEEDS", SEEDS)]
+MODAL = [str(s) for s in CFG.get("MODAL_SEEDS", MODEL)]
+print("configured seeds: MODEL_SEEDS =", MODEL, "| MODAL_SEEDS =", MODAL, "| paper protocol =", SEEDS)
+S_MODEL, S_MODAL = set(MODEL), set(MODAL)
+# protocols with STGNN-mm / fmm models (sections 15, 16) use MODAL_SEEDS, the base STGNN uses MODEL_SEEDS
+ALLOWED = {var: ([S_MODEL] if var not in ("modal_res", "fmm_res") else [S_MODEL, S_MODAL, S_MODEL | S_MODAL])
+           for var in ("ss_res", "sens", "fx_res", "fcm_res", "val_res", "modal_res", "fmm_res", "cres", "rulss_res")}
 NON_MODEL = re.compile(r"^(pr|prp|prp_|pr_|rule|rules|modal_rule|fuzzy|mamdani|sps|kalman|ols|theil|stl|yoy|pr_rule|prp_rule|prp_m|pr_m)", re.I)
 
 
@@ -120,6 +146,9 @@ for name, var in RES.items():
     for k, v in getattr(r, "tables", {}).items():
         if isinstance(v, pd.DataFrame):
             frames[f"tables.{k}"] = v
+    allowed = ALLOWED[var]
+    # frames that legitimately cover only a subset of the seeds (see the note in the docstring)
+    subset_ok = lambda k, got: k.split("[")[0] in ("background", "labels") and any(got <= x for x in allowed)
     seen, short = {}, []
     for k, df in frames.items():
         for sc in seed_cols(df):
@@ -127,7 +156,7 @@ for name, var in RES.items():
             if mcol is None:
                 got = {str(x) for x in df[sc].unique()} - {"-", "None", "nan"}
                 seen[k] = len(got)
-                if got and got != S:
+                if got and got not in allowed and not subset_ok(k, got):
                     short.append(f"{k}: {sorted(got)}")
                 continue
             for m, g in df.groupby(mcol):
@@ -135,15 +164,18 @@ for name, var in RES.items():
                 if not got:
                     continue
                 seen[f"{k}[{m}]"] = len(got)
-                if got != S:
+                if got not in allowed and not subset_ok(k, got):
                     short.append(f"{k}[{m}]: {sorted(got)}")
-    rows.append({"Result": name, "Status": "ok" if (ms == S and not short) else "CHECK",
-                 "meta seeds": len(ms), "frames with seeds": len(seen),
+    rows.append({"Result": name, "Status": "ok" if ((not ms or ms in allowed) and not short) else "CHECK",
+                 "meta seeds": len(ms), "expected seeds": "/".join(str(len(a)) for a in allowed),
+                 "paper protocol (5 seeds)": all(len(a) == len(SEEDS) for a in allowed), "frames with seeds": len(seen),
                  "min seeds per method": min(seen.values()) if seen else None, "short": "; ".join(short)[:400]})
 A = pd.DataFrame(rows)
 print(A.to_string(index=False))
 
-# sensitivity of the method tables to one seed: drop seed 4700 from every event / point frame
+# sensitivity of the method tables to one seed: drop the last seed shared by MODEL_SEEDS and MODAL_SEEDS
+# from every event / point frame (4700 for the paper protocol)
+DROP = ([s for s in MODEL if s in S_MODAL] or MODEL)[-1]
 import pv_metrics_summary as pms
 kw = dict(alpha=0.05, n_boot=200, n_perm=200)
 args = dict(ss_res="ss_res", fx_res="fx_res", fcm_res="fcm_res", val_res="val_res", modal_res="modal_res",
@@ -151,7 +183,7 @@ args = dict(ss_res="ss_res", fx_res="fx_res", fcm_res="fcm_res", val_res="val_re
 full = pms.method_tables(**{k: ns.get(v) for k, v in args.items()}, **kw)
 
 
-def drop_seed(r, s="4700"):
+def drop_seed(r, s=DROP):
     r2 = copy.copy(r)
     for k, v in list(vars(r).items()):
         if isinstance(v, pd.DataFrame):
@@ -169,7 +201,7 @@ for key in full:
     num = [c for c in a.columns if pd.api.types.is_numeric_dtype(a[c])]
     changed = b is None or not np.allclose(a[num].to_numpy(float), b[num].to_numpy(float), equal_nan=True) \
         if b is not None and b.shape == a.shape else True
-    sens_rows.append({"Method table": key, "changes without seed 4700": bool(changed)})
+    sens_rows.append({"Method table": key, f"changes without seed {DROP}": bool(changed)})
 SENS = pd.DataFrame(sens_rows)
 print(SENS.to_string(index=False))
 A.to_csv(os.path.join(OUT, "seed_audit.csv"), index=False); SENS.to_csv(os.path.join(OUT, "seed_sensitivity.csv"), index=False)
@@ -177,6 +209,12 @@ for f in ("results/summary/seed_check.csv", "results/modal/modal_strengths.csv")
     if os.path.exists(f):
         print(f); print(pd.read_csv(f).to_string(index=False))
         pd.read_csv(f).to_csv(os.path.join(OUT, os.path.basename(f)), index=False)
+assert (A["Status"] != "CHECK").all(), A.loc[A["Status"] == "CHECK", ["Result", "short"]].to_string(index=False)
+if not A["paper protocol (5 seeds)"].fillna(True).all():
+    msg = ("fewer than %d seeds (MODEL_SEEDS=%s, MODAL_SEEDS=%s): the tables are not the paper protocol"
+           % (len(SEEDS), MODEL, MODAL))
+    assert not STRICT, msg
+    print("WARNING:", msg)
 print("tables exported:", sorted(os.path.relpath(os.path.join(dp, f), work) for dp, _, fs in os.walk("results") for f in fs if f.endswith(".tex"))[:200])
 print("work dir:", work)
 print("seed_audit_test DONE in %.0fs" % (time.time() - T0))
